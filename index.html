@@ -1555,20 +1555,31 @@ const DBPTR = {
 };
 const FBM = {
   async loadShows() { await this.ready; if (!this.uid) return []; const v = await FBX.val("teachers/" + this.uid); return arr(v && v.shows).filter(x => x && (x.name || arr(x.order).length)).map(x => Object.assign(this.head(Object.assign({}, x, { order: arr(x.order) })), { owner: x.owner || "", key: x.key || "" })); },
-  async loadWorks(show) { return (await FBX.val("works/" + show.code)) || {}; },
+  async loadWorks(show) { const v = (await FBX.val("works/" + show.code)) || {}; const lite = v._lite || {}; delete v._lite; this.fillLite(show, v, lite); return v; },
+  // 오래된 화면(새로고침 전)으로 저장하면 원본만 바뀌어요. 그때는 _at이 안 맞아서 아이들은 원본을 보고, 선생님이 고치기를 열면 다시 만들어요
+
+  // 작은 사진이 틀리면(사진이 바뀌었는데 작은 사진은 예전 것) 아이들이 예전 사진을 보게 되니, 만들지 못하면 지워서 원본을 보게 해요
+  async putLite(code, id, w, ok) { try { const L = await liteOf(w); if (ok && !ok()) return; if (L) await this.retry(() => FBX.ref(`works/${code}/_lite/${id}`).set(L)); else await FBX.ref(`works/${code}/_lite/${id}`).remove(); } catch (e) { console.warn("lite", e); try { await FBX.ref(`works/${code}/_lite/${id}`).remove(); } catch (_) {} } },
+  fillLite(show, works, lite) { if (this._filling) return; this._filling = true;
+    const g = this._gen || 0, ok = () => (this._gen || 0) === g;
+    (async () => { try { const at = await FBX.val(`codes/${show.code}/updatedAt`); const fresh = at != null && lite._at === at;
+      const ids = (show.order || []).filter(id => works[id] && (!fresh || !lite[id])); if (fresh && !ids.length) return;
+      for (const id of ids) { if (!ok()) return; await this.putLite(show.code, id, works[id], ok); await new Promise(r => setTimeout(r, 150)); }
+      if (at != null && ok()) await FBX.ref(`works/${show.code}/_lite/_at`).set(at); } catch (e) { console.warn("lite fill", e); } finally { this._filling = false; } })(); },
   async newCode() { const A = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; for (let k = 0; k < 8; k++) { let c = ""; for (let i = 0; i < 6; i++) c += A[Math.floor(Math.random() * A.length)]; if (!(await FBX.val("codes/" + c)) && (!window.WG_OWN || (!(await DBPTR.get(c)) && !(await DBPTR.sharedHas(c))))) return c; } throw new Error("code"); },
   async newShow() { await this.ready; const id = "e" + Date.now().toString(36); const A = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; let key = ""; for (let i = 0; i < 6; i++) key += A[Math.floor(Math.random() * A.length)];
     return { id, code: await this.newCode(), key, owner: this.uid, name: "", theme: "", intro: "", outro: "", order: [], open: false, wpath: "", updatedAt: Date.now() }; },
   async saveShows(shows, show, works, dirtyIds, removedIds, onStep) {
-    await this.ready; if (!this.uid) throw Object.assign(new Error("login"), { code: "login" });
+    await this.ready; if (!this.uid) throw Object.assign(new Error("login"), { code: "login" }); this._gen = (this._gen || 0) + 1;
     const keep = shows.filter(x => x && (x.name || (x.order || []).length)), hd = x => Object.assign(this.head(x), { owner: x.owner || this.uid });
     // a brand-new show first stores its secret key (nobody can read it back; it only lets other devices claim the show)
     if (show && show.key && !show.keyed && (!show.owner || show.owner === this.uid) && !(await FBX.val("codes/" + show.code))) { try { await FBX.ref("keys/" + show.code).set(show.key); } catch (_) {} show.keyed = true; }
     // the show's header first (it says who owns the code), then its works, then the teacher's own list
     if (show) { await this.retry(() => FBX.ref("codes/" + show.code).set(hd(show))); if (window.WG_OWN && !show.ptr) { const g = await DBPTR.get(show.code); if (!g ? await DBPTR.put(show.code) : g.p === DBPTR.mine().p) show.ptr = 1; }
       if (window.WG_TK && show.key) { try { await FBX.ref("tlist/" + window.WG_TK + "/" + show.code).set(show.key); } catch (e) { console.warn("tlist", e); } } let n = 0;
-      for (const id of dirtyIds) { if (onStep) onStep(++n, dirtyIds.length); await this.retry(() => FBX.ref(`works/${show.code}/${id}`).set(works[id])); }
-      for (const id of removedIds) { try { await FBX.ref(`works/${show.code}/${id}`).remove(); } catch (_) {} } }
+      for (const id of dirtyIds) { if (onStep) onStep(++n, dirtyIds.length); await this.retry(() => FBX.ref(`works/${show.code}/${id}`).set(works[id])); await this.putLite(show.code, id, works[id]); }
+      try { await FBX.ref(`works/${show.code}/_lite/_at`).set(show.updatedAt || 0); } catch (_) {}
+      for (const id of removedIds) { try { await FBX.ref(`works/${show.code}/${id}`).remove(); } catch (_) {} try { await FBX.ref(`works/${show.code}/_lite/${id}`).remove(); } catch (_) {} } }
     for (const x of keep) if (!show || x.id !== show.id) { try { await FBX.ref("codes/" + x.code).set(hd(x)); } catch (_) {} }
     await this.retry(() => FBX.ref("teachers/" + this.uid).set({ shows: keep.map(x => Object.assign(this.head(x), { owner: x.owner || this.uid, key: x.key || "" })), updatedAt: Date.now() }));
   },
@@ -1577,7 +1588,11 @@ const FBM = {
     try { await FBX.ref("codes/" + show.code).remove(); } catch (_) {} try { await FBX.ref("keys/" + show.code).remove(); } catch (_) {} try { await FBX.ref("claims/" + show.code).remove(); } catch (_) {} try { localStorage.removeItem("mc_seen_" + show.code); } catch (_) {}
     await this.saveShows(shows.filter(x => x.id !== show.id), null, {}, [], []);
   },
-  async findRoom(code) { await this.ready; if (code === "SAMPLE") return sampleRoom(); const h = await FBX.val("codes/" + code); if (!h) return null; return Object.assign({}, h, { order: arr(h.order), works: (await FBX.val("works/" + code)) || {}, owner: h.owner }); },
+  async findRoom(code) { await this.ready; if (code === "SAMPLE") return sampleRoom(); const h = await FBX.val("codes/" + code); if (!h) return null; const order = arr(h.order);
+    let lite = {}; try { lite = (await FBX.val("works/" + code + "/_lite")) || {}; } catch (e) { console.warn("lite", e); } if (lite._at == null || lite._at !== h.updatedAt) lite = {};
+    const works = {}, need = order.filter(id => !(lite[id] && lite[id].name)); order.forEach(id => { if (lite[id] && lite[id].name) works[id] = lite[id]; });
+    if (need.length) (await Promise.all(need.map(id => FBX.val(`works/${code}/${id}`).catch(() => null)))).forEach((w, i) => { if (w) works[need[i]] = w; });
+    return Object.assign({}, h, { order, works, owner: h.owner }); },
   async audio(owner, s) { if (this.audioCache[s.id]) return this.audioCache[s.id]; let d = ""; for (let k = 0; k < s.audio; k++) { const x = await FBX.val(`audio/${ROOM.code}/${s.id}_${k}`); if (!x) return null; d += x.d || ""; } if (!/^data:audio\//.test(d)) return null; return (this.audioCache[s.id] = d); },
   watch(kind, code, cb) { if (code === "SAMPLE") { cb(this.L(kind + "_" + code) || []); return; }
     // claps are one small number per work (clapn/{code}/{work}); rows left from older versions are counted once
@@ -2156,6 +2171,9 @@ function addWanderers() {
 
 /* ================= entering / leaving ================= */
 function fileToDataURL(f) { return new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(f); }); }
+/* ---- 관람용 작은 사진: works/{code}/_lite/{id} = 이름·제목·설명 + 작게 줄인 사진 (원본은 works/{code}/{id}에 그대로) ---- */
+async function liteImg(data) { try { const im = await loadImg(data); let out = ""; for (const [m, q] of [[640, .6], [560, .5], [480, .45], [400, .4]]) { const sc = Math.min(1, m / Math.max(im.naturalWidth, im.naturalHeight)), [c, x] = cv(Math.max(1, Math.round(im.naturalWidth * sc)), Math.max(1, Math.round(im.naturalHeight * sc))); x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height); x.drawImage(im, 0, 0, c.width, c.height); out = c.toDataURL("image/jpeg", q); if (out.length < 36000) break; } return out; } catch (_) { return ""; } }
+async function liteOf(w) { if (!w || typeof w !== "object") return null; const L = {}; for (const k in w) if (k !== "img") L[k] = w[k]; if (w.img) { const im = await liteImg(w.img); if (!im || im.length >= w.img.length) return null; L.img = im; } return L; }
 async function shrinkImg(data, mx, target) { try { const im = await loadImg(data); for (const [m, q] of [[mx, .6], [Math.round(mx * .8), .55], [Math.round(mx * .65), .5]]) { const sc = Math.min(1, m / Math.max(im.naturalWidth, im.naturalHeight)), [c, x] = cv(Math.max(1, Math.round(im.naturalWidth * sc)), Math.max(1, Math.round(im.naturalHeight * sc))); x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height); x.drawImage(im, 0, 0, c.width, c.height); const out = c.toDataURL("image/jpeg", q); if (out.length < target || m < 400) return out; } } catch (_) {} return ""; }
 async function fileToJpeg(f) {
   let src = null, url = "", w = 0, h = 0;
